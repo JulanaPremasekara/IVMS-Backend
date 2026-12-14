@@ -1,7 +1,5 @@
 package com.example.demo.controller;
 
-
-
 import com.example.demo.dto.ActiveShipmentRowDto;
 import com.example.demo.dto.ArrivalShipmentDto;
 import com.example.demo.dto.TimeLineEventsDto;
@@ -26,13 +24,13 @@ public class ShipmentController {
     }
 
     @GetMapping("/incoming")
-    public List<ArrivalShipmentDto> getThisWeekShipments() {
-        return shipmentService.findByShipmentCommingBetween();
+    public List<ArrivalShipmentDto> getIncomingShipments() {
+        return shipmentService.getIncomingShipmentsForCurrentWeek();
     }
 
     @GetMapping("/{trackID}/timeline")
-    public List<TimeLineEventsDto> getTimeLineShipments(@PathVariable("trackID") String trackingId) {
-        return shipmentService.getShipmentTimeLine(trackingId);
+    public List<TimeLineEventsDto> getShipmentTimeline(@PathVariable("trackID") String trackingId) {
+        return shipmentService.getShipmentTimeline(trackingId);
     }
 
     @PutMapping("/{trackingId}/status")
@@ -49,8 +47,4 @@ public class ShipmentController {
 
         return ResponseEntity.ok("Shipment status updated successfully");
     }
-//   @GetMapping("/this-week")
-//    public List<ActiveShipmentRowDto> getThisWeekShipments() {
-//        return shipmentService.findByShipmentCommingBetween();
-//   }
 }

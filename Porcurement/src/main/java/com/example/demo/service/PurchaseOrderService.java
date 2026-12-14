@@ -1,6 +1,5 @@
 package com.example.demo.service;
 
-import com.example.demo.config.InventoryClient;
 import com.example.demo.config.VendorClient;
 import com.example.demo.dto.*;
 import com.example.demo.entity.*;
@@ -8,8 +7,6 @@ import com.example.demo.enums.PurchaseOrderStatus;
 import com.example.demo.enums.ShipmentStatus;
 import com.example.demo.repo.*;
 import jakarta.persistence.EntityNotFoundException;
-import jakarta.validation.Valid;
-import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -24,136 +21,116 @@ import java.util.List;
 @Service
 public class PurchaseOrderService {
 
-    private final PurchaseOrderRepository repo;
-    private final PartialReceiptRepository partialRepo;
-    private final PartialReceiptItemRepository partialItemRepo;
-    private final PurchaseOrderItemRepository purchaseOrderItemRepo;
-    private final ShipmentRepository shipmentRepo;
+    private static final String ORDER_DATE_PATTERN = "MMM dd, yyyy";
+    private final PurchaseOrderRepository purchaseOrderRepository;
+    private final PartialReceiptRepository partialReceiptRepository;
+    private final PartialReceiptItemRepository partialReceiptItemRepository;
+    private final PurchaseOrderItemRepository purchaseOrderItemRepository;
+    private final ShipmentRepository shipmentRepository;
     private final ShipmentTimelineEventRepository shipmentTimelineEventRepository;
-    private final InventoryClient inventoryClient;
     private final VendorClient vendorClient;
 
     public PurchaseOrderService(
-            PurchaseOrderRepository repo,
-            PurchaseOrderItemRepository purchaseOrderItemRepo,
-            PartialReceiptRepository partialRepo,
-            PartialReceiptItemRepository partialItemRepo,
-            ShipmentRepository shipmentRepo,
+            PurchaseOrderRepository purchaseOrderRepository,
+            PurchaseOrderItemRepository purchaseOrderItemRepository,
+            PartialReceiptRepository partialReceiptRepository,
+            PartialReceiptItemRepository partialReceiptItemRepository,
+            ShipmentRepository shipmentRepository,
             ShipmentTimelineEventRepository shipmentTimelineEventRepository,
-            InventoryClient inventoryClient,
             VendorClient vendorClient) {
-        this.repo = repo;
-        this.purchaseOrderItemRepo = purchaseOrderItemRepo;
-        this.partialRepo = partialRepo;
-        this.partialItemRepo = partialItemRepo;
-        this.shipmentRepo = shipmentRepo;
+        this.purchaseOrderRepository = purchaseOrderRepository;
+        this.purchaseOrderItemRepository = purchaseOrderItemRepository;
+        this.partialReceiptRepository = partialReceiptRepository;
+        this.partialReceiptItemRepository = partialReceiptItemRepository;
+        this.shipmentRepository = shipmentRepository;
         this.shipmentTimelineEventRepository = shipmentTimelineEventRepository;
-        this.inventoryClient = inventoryClient;
         this.vendorClient = vendorClient;
     }
 
     @Transactional
-    public PurchaseOrder create(CreatePurchaseOrderRequest req) {
-        PurchaseOrder po = new PurchaseOrder();
-        po.setVendorId(req.vendorId());
-        po.setExpectedDeliveryDate(req.expectedDeliveryDate());
-        po.setShippingMethod(req.shippingMethod());
-        po.setInternalNotes(req.internalNotes());
-        po.setStatus(req.status());
-        po.setPoNumber(generatePoNumber());
-        po.setTotalAmount(req.totalAmount());
-        po.setCreatedDate(LocalDateTime.now());
-        po.setCreatedBy("SYSTEM_USER");
+    public PurchaseOrder create(CreatePurchaseOrderRequest request) {
+        PurchaseOrder purchaseOrder = initializePurchaseOrder(request);
+        List<PurchaseOrderItem> items = request.items().stream()
+                .map(item -> createOrderItem(purchaseOrder, item))
+                .toList();
+        purchaseOrder.setItems(items);
+        return purchaseOrderRepository.save(purchaseOrder);
+    }
 
-        List<PurchaseOrderItem> poItems = req.items().stream().map(i -> {
-            PurchaseOrderItem item = new PurchaseOrderItem();
-            item.setInventoryItemId(i.inventoryItemId());
-            item.setSku(i.sku());
-            item.setQuantity(i.quantity());
-            item.setPrice(i.price());
-            item.setReceivedQty(0);
-            item.setDamagedQty(0);
-            item.setRemainingQty(i.quantity());
-            item.setPurchaseOrder(po);
-            return item;
-        }).toList();
+    private PurchaseOrder initializePurchaseOrder(CreatePurchaseOrderRequest request) {
+        PurchaseOrder purchaseOrder = new PurchaseOrder();
+        applyOrderDetails(purchaseOrder, request);
+        purchaseOrder.setPoNumber(generatePoNumber());
+        purchaseOrder.setTotalAmount(request.totalAmount());
+        purchaseOrder.setCreatedDate(LocalDateTime.now());
+        purchaseOrder.setCreatedBy("SYSTEM_USER");
+        return purchaseOrder;
+    }
 
-        po.setItems(poItems);
-
-        return repo.save(po);
+    private PurchaseOrderItem createOrderItem(PurchaseOrder order, CreatePurchaseOrderItemRequest request) {
+        PurchaseOrderItem item = new PurchaseOrderItem();
+        applyItemDetails(item, request);
+        item.setReceivedQty(0);
+        item.setDamagedQty(0);
+        item.setRemainingQty(request.quantity());
+        item.setPurchaseOrder(order);
+        return item;
     }
 
     private String generatePoNumber() {
         LocalDate today = LocalDate.now();
-
-        LocalDateTime startOfDay = today.atStartOfDay();
-        LocalDateTime endOfDay = today.atTime(LocalTime.MAX);
-
-        long todayCount = repo.countByCreatedDateBetween(startOfDay, endOfDay);
-        long nextNumber = todayCount + 1;
-
-        return String.format("PO-%s-%04d", today, nextNumber);
+        return String.format("PO-%s-%04d", today, nextNumberFromOrderCount(today));
     }
 
     public List<PurchaseOrderResponse> mapToResponseList(List<PurchaseOrder> purchaseOrders) {
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("MMM dd, yyyy");
-
+        DateTimeFormatter formatter = DateTimeFormatter.ofPattern(ORDER_DATE_PATTERN);
         return purchaseOrders.stream()
-                .map(po -> {
-                    VendorResponse vendor = vendorClient.getVendor(po.getVendorId());
-
-                    return new PurchaseOrderResponse(
-                            po.getPoNumber(),
-                            vendor != null ? vendor.getCompanyName() : "Unknown Vendor",
-                            po.getStatus().name(),
-                            po.getCreatedDate().format(formatter),
-                            po.getExpectedDeliveryDate() != null
-                                    ? po.getExpectedDeliveryDate().format(formatter)
-                                    : null,
-                            po.getTotalAmount(),
-                            po.getCreatedBy(),
-                            po.getItems().stream()
-                                    .map(PurchaseOrderItem::getSku)
-                                    .toList()
-                    );
-                })
+                .map(order -> mapToResponse(order, formatter))
                 .toList();
     }
+
     public List<PurchaseOrderResponse> getAllPurchaseOrders() {
-        List<PurchaseOrder> purchaseOrders = repo.findAllWithItemsOrderByPoNumberDesc();
+        List<PurchaseOrder> purchaseOrders = purchaseOrderRepository.findAllWithItemsOrderByPoNumberDesc();
         return mapToResponseList(purchaseOrders);
     }
 
     @Transactional
-    public PurchaseOrder approveBySupplier(String poId, String supplierUser) {
-        PurchaseOrder po = repo.findByPoNumber(poId)
-                .orElseThrow(() -> new IllegalArgumentException("PO not found: " + poId));
+    public PurchaseOrder approveBySupplier(String purchaseOrderNumber, String supplierUser) {
+        PurchaseOrder purchaseOrder = purchaseOrderRepository.findByPoNumber(purchaseOrderNumber)
+                .orElseThrow(() -> new IllegalArgumentException("PO not found: " + purchaseOrderNumber));
 
-        if (po.getStatus() != PurchaseOrderStatus.SENT) {
+        if (purchaseOrder.getStatus() != PurchaseOrderStatus.SENT) {
             throw new IllegalStateException("Only SENT purchase orders can be approved.");
         }
 
-        po.setStatus(PurchaseOrderStatus.APPROVED);
+        purchaseOrder.setStatus(PurchaseOrderStatus.APPROVED);
 
-        if (po.getShipment() == null) {
-            Shipment shipment = Shipment.builder()
-                    .vendorId(po.getVendorId())
-                    .origin("TBD")
-                    .destination("TBD")
-                    .status(ShipmentStatus.APPROVED)
-                    .trackingId(generateTrackingNumber())
-                    .estimatedArrival(po.getExpectedDeliveryDate())
-                    .createdDate(LocalDateTime.now())
-                    .build();
-
-            po.attachShipment(shipment);
+        if (purchaseOrder.getShipment() == null) {
+            purchaseOrder.attachShipment(createApprovedShipment(purchaseOrder));
         }
 
-        Shipment shipment = shipmentRepo.findByTrackingId(po.getShipment().getTrackingId())
+        Shipment shipment = shipmentRepository.findByTrackingId(purchaseOrder.getShipment().getTrackingId())
                 .orElseThrow(() -> new RuntimeException("Shipment not found"));
 
         shipment.setStatus(ShipmentStatus.APPROVED);
+        saveApprovalEvent(shipment);
+        shipmentRepository.save(shipment);
+        return purchaseOrderRepository.save(purchaseOrder);
+    }
 
+    private Shipment createApprovedShipment(PurchaseOrder purchaseOrder) {
+        return Shipment.builder()
+                .vendorId(purchaseOrder.getVendorId())
+                .origin("TBD")
+                .destination("TBD")
+                .status(ShipmentStatus.APPROVED)
+                .trackingId(generateTrackingNumber())
+                .estimatedArrival(purchaseOrder.getExpectedDeliveryDate())
+                .createdDate(LocalDateTime.now())
+                .build();
+    }
+
+    private void saveApprovalEvent(Shipment shipment) {
         ShipmentTimeLineEvent event = new ShipmentTimeLineEvent();
         event.setShipment(shipment);
         event.setStatus(ShipmentStatus.APPROVED);
@@ -162,33 +139,28 @@ public class PurchaseOrderService {
         event.setNote("Vendor Accept the Order");
 
         shipmentTimelineEventRepository.save(event);
-        shipmentRepo.save(shipment);
-        return repo.save(po);
     }
 
-    public PurchaseOrder get(Long poId) {
-        return repo.findById(poId)
-                .orElseThrow(() -> new IllegalArgumentException("PO not found: " + poId));
+    public PurchaseOrder get(Long purchaseOrderId) {
+        return purchaseOrderRepository.findById(purchaseOrderId)
+                .orElseThrow(() -> new IllegalArgumentException("PO not found: " + purchaseOrderId));
     }
 
     private String generateTrackingNumber() {
         LocalDate today = LocalDate.now();
+        return String.format("TRC-%s-%04d", today, nextNumberFromOrderCount(today));
+    }
 
-        LocalDateTime startOfDay = today.atStartOfDay();
-        LocalDateTime endOfDay = today.atTime(LocalTime.MAX);
-
-        long todayCount = repo.countByCreatedDateBetween(startOfDay, endOfDay);
-        long nextNumber = todayCount + 1;
-
-        return String.format("TRC-%s-%04d", today, nextNumber);
+    private long nextNumberFromOrderCount(LocalDate date) {
+        return purchaseOrderRepository.countByCreatedDateBetween(date.atStartOfDay(), date.atTime(LocalTime.MAX)) + 1;
     }
 
     @Transactional
     public void savePartialReceipt(PartialReceiptRequest request) {
-        PurchaseOrder originalOrder = repo.findByPoNumber(request.orderId())
+        PurchaseOrder originalOrder = purchaseOrderRepository.findByPoNumber(request.orderId())
                 .orElseThrow(() -> new EntityNotFoundException("PO not found: " + request.orderId()));
 
-        Shipment shipment = shipmentRepo.findByTrackingId(request.shipmentId())
+        Shipment shipment = shipmentRepository.findByTrackingId(request.shipmentId())
                 .orElseThrow(() -> new EntityNotFoundException("Shipment not found: " + request.shipmentId()));
 
         validateShipmentBelongsToOrder(originalOrder, shipment);
@@ -196,6 +168,32 @@ public class PurchaseOrderService {
         originalOrder.setStatus(PurchaseOrderStatus.RECEIVED);
         shipment.setStatus(ShipmentStatus.DELIVERED);
 
+        PurchaseOrder replacement = initializeReplacementOrder(originalOrder);
+        BigDecimal reorderTotal = BigDecimal.ZERO;
+        List<PartialReceiptItem> receiptItems = new ArrayList<>();
+        for (PartialItemRequest itemRequest : request.items()) {
+            PurchaseOrderItem originalItem = receiveOriginalItem(originalOrder, itemRequest);
+            int reorderQuantity = quantityOrZero(itemRequest.newOrderQty());
+            PurchaseOrderItem reorderItem = null;
+            if (reorderQuantity > 0) {
+                reorderItem = addReorderItem(replacement, originalItem, reorderQuantity);
+                BigDecimal lineTotal = originalItem.getPrice().multiply(BigDecimal.valueOf(reorderQuantity));
+                reorderTotal = reorderTotal.add(lineTotal);
+            }
+            receiptItems.add(createReceiptItem(originalItem, reorderItem, itemRequest, reorderQuantity));
+        }
+
+        purchaseOrderRepository.save(originalOrder);
+        shipmentRepository.save(shipment);
+        PurchaseOrder savedReplacement = null;
+        if (!replacement.getItems().isEmpty()) {
+            replacement.setTotalAmount(reorderTotal);
+            savedReplacement = purchaseOrderRepository.save(replacement);
+        }
+        saveReceiptWithItems(request, originalOrder, savedReplacement, receiptItems);
+    }
+
+    private PurchaseOrder initializeReplacementOrder(PurchaseOrder originalOrder) {
         PurchaseOrder newOrder = new PurchaseOrder();
         newOrder.setPoNumber(generatePoNumber());
         newOrder.setVendorId(originalOrder.getVendorId());
@@ -206,72 +204,51 @@ public class PurchaseOrderService {
         newOrder.setTotalAmount(BigDecimal.ZERO);
         newOrder.setCreatedDate(LocalDateTime.now());
         newOrder.setCreatedBy("SYSTEM_USER");
+        return newOrder;
+    }
 
-        BigDecimal newOrderTotal = BigDecimal.ZERO;
-        List<PartialReceiptItem> partialItems = new ArrayList<>();
-        boolean hasReorderItems = false;
+    private PurchaseOrderItem receiveOriginalItem(PurchaseOrder originalOrder, PartialItemRequest request) {
+        PurchaseOrderItem item = purchaseOrderItemRepository.findByIdAndPurchaseOrderId(request.itemId(), originalOrder.getId())
+                .orElseThrow(() -> new EntityNotFoundException(
+                        "PO item not found for itemId=" + request.itemId() + " and purchaseOrderId=" + originalOrder.getId()));
+        validatePartialItem(request);
+        item.setReceivedQty(request.receivedQty());
+        item.setDamagedQty(request.damagedQty());
+        item.setRemainingQty(request.remainingQty());
+        return item;
+    }
 
-        for (PartialItemRequest itemRequest : request.items()) {
-            PurchaseOrderItem originalItem = purchaseOrderItemRepo
-                    .findByIdAndPurchaseOrderId(itemRequest.itemId(), originalOrder.getId())
-                    .orElseThrow(() -> new EntityNotFoundException(
-                            "PO item not found for itemId=" + itemRequest.itemId()
-                                    + " and purchaseOrderId=" + originalOrder.getId()
-                    ));
+    private PurchaseOrderItem addReorderItem(PurchaseOrder replacement, PurchaseOrderItem original, int quantity) {
+        PurchaseOrderItem reorderItem = PurchaseOrderItem.builder()
+                .inventoryItemId(original.getInventoryItemId())
+                .sku(original.getSku())
+                .quantity(quantity)
+                .price(original.getPrice())
+                .receivedQty(0)
+                .damagedQty(0)
+                .remainingQty(quantity)
+                .build();
+        replacement.addItem(reorderItem);
+        return reorderItem;
+    }
 
-            validatePartialItem(itemRequest);
+    private PartialReceiptItem createReceiptItem(PurchaseOrderItem original, PurchaseOrderItem reorderItem,
+                                                 PartialItemRequest request, int reorderQuantity) {
+        return PartialReceiptItem.builder()
+                .previousPurchaseOrderItem(original)
+                .newPurchaseOrderItem(reorderItem)
+                .inventoryItemId(original.getInventoryItemId())
+                .sku(original.getSku())
+                .orderedQty(request.orderedQty())
+                .receivedQty(request.receivedQty())
+                .damagedQty(request.damagedQty())
+                .remainingQty(request.remainingQty())
+                .newOrderQty(reorderQuantity)
+                .build();
+    }
 
-            originalItem.setReceivedQty(itemRequest.receivedQty());
-            originalItem.setDamagedQty(itemRequest.damagedQty());
-            originalItem.setRemainingQty(itemRequest.remainingQty());
-
-            int newOrderQty = safe(itemRequest.newOrderQty());
-            PurchaseOrderItem newPoItem = null;
-
-            if (newOrderQty > 0) {
-                hasReorderItems = true;
-
-                newPoItem = PurchaseOrderItem.builder()
-                        .inventoryItemId(originalItem.getInventoryItemId())
-                        .sku(originalItem.getSku())
-                        .quantity(newOrderQty)
-                        .price(originalItem.getPrice())
-                        .receivedQty(0)
-                        .damagedQty(0)
-                        .remainingQty(newOrderQty)
-                        .build();
-
-                newOrder.addItem(newPoItem);
-
-                BigDecimal lineTotal = originalItem.getPrice()
-                        .multiply(BigDecimal.valueOf(newOrderQty));
-                newOrderTotal = newOrderTotal.add(lineTotal);
-            }
-
-            PartialReceiptItem partialItem = PartialReceiptItem.builder()
-                    .previousPurchaseOrderItem(originalItem)
-                    .newPurchaseOrderItem(newPoItem)
-                    .inventoryItemId(originalItem.getInventoryItemId())
-                    .sku(originalItem.getSku())
-                    .orderedQty(itemRequest.orderedQty())
-                    .receivedQty(itemRequest.receivedQty())
-                    .damagedQty(itemRequest.damagedQty())
-                    .remainingQty(itemRequest.remainingQty())
-                    .newOrderQty(newOrderQty)
-                    .build();
-
-            partialItems.add(partialItem);
-        }
-
-        repo.save(originalOrder);
-        shipmentRepo.save(shipment);
-
-        PurchaseOrder savedNewOrder = null;
-        if (hasReorderItems) {
-            newOrder.setTotalAmount(newOrderTotal);
-            savedNewOrder = repo.save(newOrder);
-        }
-
+    private void saveReceiptWithItems(PartialReceiptRequest request, PurchaseOrder originalOrder,
+                                      PurchaseOrder savedNewOrder, List<PartialReceiptItem> partialItems) {
         PartialReceipt partialReceipt = PartialReceipt.builder()
                 .previousPurchaseOrder(originalOrder)
                 .newPurchaseOrder(savedNewOrder)
@@ -281,27 +258,28 @@ public class PurchaseOrderService {
                 .createdBy("SYSTEM_USER")
                 .build();
 
-        partialRepo.save(partialReceipt);
+        partialReceiptRepository.save(partialReceipt);
 
         for (PartialReceiptItem partialItem : partialItems) {
             partialItem.setPartialReceipt(partialReceipt);
         }
 
-        partialItemRepo.saveAll(partialItems);
+        partialReceiptItemRepository.saveAll(partialItems);
     }
 
     private void validateShipmentBelongsToOrder(PurchaseOrder order, Shipment shipment) {
-        if (shipment.getPurchaseOrder() == null || !shipment.getPurchaseOrder().getId().equals(order.getId())) {
+        PurchaseOrder shipmentOrder = shipment.getPurchaseOrder();
+        if (shipmentOrder == null || !shipmentOrder.getId().equals(order.getId())) {
             throw new IllegalArgumentException("Shipment does not belong to the provided purchase order");
         }
     }
 
     private void validatePartialItem(PartialItemRequest item) {
-        int orderedQty = safe(item.orderedQty());
-        int receivedQty = safe(item.receivedQty());
-        int damagedQty = safe(item.damagedQty());
-        int remainingQty = safe(item.remainingQty());
-        int newOrderQty = safe(item.newOrderQty());
+        int orderedQty = quantityOrZero(item.orderedQty());
+        int receivedQty = quantityOrZero(item.receivedQty());
+        int damagedQty = quantityOrZero(item.damagedQty());
+        int remainingQty = quantityOrZero(item.remainingQty());
+        int newOrderQty = quantityOrZero(item.newOrderQty());
 
         if (orderedQty < 0 || receivedQty < 0 || damagedQty < 0 || remainingQty < 0 || newOrderQty < 0) {
             throw new IllegalArgumentException("Quantities cannot be negative for item: " + item.itemName());
@@ -328,12 +306,20 @@ public class PurchaseOrderService {
         }
     }
 
-    private int safe(Integer value) {
+    private int quantityOrZero(Integer value) {
         return value == null ? 0 : value;
     }
 
     @Transactional
-    public void voidPurchaseOrder(String poId, String note, Boolean notifyVendor) {
+    public void voidPurchaseOrder(String purchaseOrderNumber, String note, Boolean notifyVendor) {
+        String reason = validateAndTrimVoidReason(note);
+        PurchaseOrder purchaseOrder = requirePurchaseOrder(purchaseOrderNumber);
+        purchaseOrder.setStatus(PurchaseOrderStatus.VOIDED);
+        purchaseOrder.setInternalNotes(reason);
+        purchaseOrderRepository.save(purchaseOrder);
+    }
+
+    private String validateAndTrimVoidReason(String note) {
         if (note == null || note.isBlank()) {
             throw new IllegalArgumentException("Reason is required");
         }
@@ -349,97 +335,90 @@ public class PurchaseOrderService {
         }
 
         String[] sentences = cleanNote.split("[.!?]+");
-        int count = 0;
-        for (String s : sentences) {
-            if (!s.trim().isEmpty()) {
-                count++;
+        int sentenceCount = 0;
+        for (String sentence : sentences) {
+            if (!sentence.trim().isEmpty()) {
+                sentenceCount++;
             }
         }
 
-        if (count > 1) {
+        if (sentenceCount > 1) {
             throw new IllegalArgumentException("Reason must contain only one sentence");
         }
 
-        PurchaseOrder po = repo.findByPoNumber(poId)
-                .orElseThrow(() -> new IllegalArgumentException("Purchase Order not found"));
-
-        po.setStatus(PurchaseOrderStatus.VOIDED);
-        po.setInternalNotes(cleanNote);
-
-        // optional:
-        repo.save(po);
-        // po.setNotifyVendor(Boolean.TRUE.equals(notifyVendor));
+        return cleanNote;
     }
 
     @Transactional
-    public PurchaseOrder updatePurchaseOrder(String id, CreatePurchaseOrderRequest req) {
-        PurchaseOrder po = repo.findByPoNumber(id)
-                .orElseThrow(() -> new IllegalArgumentException("Purchase Order not found"));
+    public PurchaseOrder updatePurchaseOrder(String purchaseOrderNumber, CreatePurchaseOrderRequest request) {
+        PurchaseOrder purchaseOrder = requirePurchaseOrder(purchaseOrderNumber);
+        applyOrderDetails(purchaseOrder, request);
+        purchaseOrder.setTotalAmount(request.totalAmount());
+        updateOrderItems(purchaseOrder, request.items());
+        return purchaseOrderRepository.save(purchaseOrder);
+    }
 
-        po.setVendorId(req.vendorId());
-        po.setExpectedDeliveryDate(req.expectedDeliveryDate());
-        po.setShippingMethod(req.shippingMethod());
-        po.setInternalNotes(req.internalNotes());
-        po.setStatus(req.status());
-        po.setTotalAmount(req.totalAmount());
+    private void applyOrderDetails(PurchaseOrder purchaseOrder, CreatePurchaseOrderRequest request) {
+        purchaseOrder.setVendorId(request.vendorId());
+        purchaseOrder.setExpectedDeliveryDate(request.expectedDeliveryDate());
+        purchaseOrder.setShippingMethod(request.shippingMethod());
+        purchaseOrder.setInternalNotes(request.internalNotes());
+        purchaseOrder.setStatus(request.status());
+    }
 
-        if (po.getItems() == null) {
-            po.setItems(new ArrayList<>());
+    private void updateOrderItems(PurchaseOrder purchaseOrder, List<CreatePurchaseOrderItemRequest> requestedItems) {
+        if (purchaseOrder.getItems() == null) {
+            purchaseOrder.setItems(new ArrayList<>());
         }
 
-        List<PurchaseOrderItem> existingItems = po.getItems();
+        List<PurchaseOrderItem> existingItems = purchaseOrder.getItems();
 
-        for (var reqItem : req.items()) {
-            PurchaseOrderItem matchedItem = existingItems.stream()
-                    .filter(existing ->
-                            existing.getInventoryItemId() != null
-                                    && existing.getInventoryItemId().equals(reqItem.inventoryItemId()))
-                    .findFirst()
-                    .orElse(null);
-
-            if (matchedItem == null) {
-                matchedItem = existingItems.stream()
-                        .filter(existing ->
-                                existing.getSku() != null
-                                        && existing.getSku().equals(reqItem.sku()))
-                        .findFirst()
-                        .orElse(null);
-            }
-
+        for (CreatePurchaseOrderItemRequest itemRequest : requestedItems) {
+            PurchaseOrderItem matchedItem = findMatchingItem(existingItems, itemRequest);
             if (matchedItem != null) {
-                matchedItem.setInventoryItemId(reqItem.inventoryItemId());
-                matchedItem.setSku(reqItem.sku());
-                matchedItem.setQuantity(reqItem.quantity());
-                matchedItem.setPrice(reqItem.price());
-
-                int receivedQty = matchedItem.getReceivedQty() == null ? 0 : matchedItem.getReceivedQty();
-                int damagedQty = matchedItem.getDamagedQty() == null ? 0 : matchedItem.getDamagedQty();
-
-                int recalculatedRemainingQty = reqItem.quantity() - receivedQty - damagedQty;
-                matchedItem.setRemainingQty(Math.max(recalculatedRemainingQty, 0));
+                updateExistingItem(matchedItem, itemRequest);
             } else {
-                PurchaseOrderItem newItem = new PurchaseOrderItem();
-                newItem.setInventoryItemId(reqItem.inventoryItemId());
-                newItem.setSku(reqItem.sku());
-                newItem.setQuantity(reqItem.quantity());
-                newItem.setPrice(reqItem.price());
-                newItem.setReceivedQty(0);
-                newItem.setDamagedQty(0);
-                newItem.setRemainingQty(reqItem.quantity());
-                newItem.setPurchaseOrder(po);
-
-                existingItems.add(newItem);
+                existingItems.add(createOrderItem(purchaseOrder, itemRequest));
             }
         }
 
+        validateNoItemsRemoved(existingItems, requestedItems);
+    }
+
+    private PurchaseOrderItem findMatchingItem(List<PurchaseOrderItem> items, CreatePurchaseOrderItemRequest request) {
+        for (PurchaseOrderItem item : items) {
+            if (matchesInventoryId(item, request)) {
+                return item;
+            }
+        }
+        for (PurchaseOrderItem item : items) {
+            if (matchesSku(item, request)) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private void updateExistingItem(PurchaseOrderItem item, CreatePurchaseOrderItemRequest request) {
+        applyItemDetails(item, request);
+        int received = quantityOrZero(item.getReceivedQty());
+        int damaged = quantityOrZero(item.getDamagedQty());
+        int remaining = request.quantity() - received - damaged;
+        item.setRemainingQty(Math.max(remaining, 0));
+    }
+
+    private void applyItemDetails(PurchaseOrderItem item, CreatePurchaseOrderItemRequest request) {
+        item.setInventoryItemId(request.inventoryItemId());
+        item.setSku(request.sku());
+        item.setQuantity(request.quantity());
+        item.setPrice(request.price());
+    }
+
+    private void validateNoItemsRemoved(List<PurchaseOrderItem> existingItems,
+                                        List<CreatePurchaseOrderItemRequest> requestedItems) {
         for (PurchaseOrderItem existingItem : existingItems) {
-            boolean existsInRequest = req.items().stream().anyMatch(reqItem ->
-                    (existingItem.getInventoryItemId() != null
-                            && existingItem.getInventoryItemId().equals(reqItem.inventoryItemId()))
-                            ||
-                            (existingItem.getSku() != null
-                                    && existingItem.getSku().equals(reqItem.sku()))
-            );
+            boolean existsInRequest = requestedItems.stream()
+                    .anyMatch(request -> matchesInventoryId(existingItem, request) || matchesSku(existingItem, request));
 
             if (!existsInRequest) {
                 throw new IllegalStateException(
@@ -448,34 +427,40 @@ public class PurchaseOrderService {
                 );
             }
         }
-
-        return repo.save(po);
     }
 
-    public ResponseEntity<PurchaseOrderResponse> getOrderByID(String id) {
-        return repo.findByPoNumber(id)
-                .map(this::mapToResponse) // Maps the single PO to a Response
-                .map(ResponseEntity::ok)   // Wraps it in 200 OK
+    private boolean matchesInventoryId(PurchaseOrderItem item, CreatePurchaseOrderItemRequest request) {
+        return item.getInventoryItemId() != null && item.getInventoryItemId().equals(request.inventoryItemId());
+    }
+
+    private boolean matchesSku(PurchaseOrderItem item, CreatePurchaseOrderItemRequest request) {
+        return item.getSku() != null && item.getSku().equals(request.sku());
+    }
+
+    private PurchaseOrder requirePurchaseOrder(String purchaseOrderNumber) {
+        return purchaseOrderRepository.findByPoNumber(purchaseOrderNumber)
                 .orElseThrow(() -> new IllegalArgumentException("Purchase Order not found"));
     }
 
-    private PurchaseOrderResponse mapToResponse(PurchaseOrder po) {
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("MMM dd, yyyy");
+    public PurchaseOrderResponse getPurchaseOrderByNumber(String purchaseOrderNumber) {
+        PurchaseOrder order = requirePurchaseOrder(purchaseOrderNumber);
+        return mapToResponse(order, DateTimeFormatter.ofPattern(ORDER_DATE_PATTERN));
+    }
 
-        VendorResponse vendor = vendorClient.getVendor(po.getVendorId());
-
+    private PurchaseOrderResponse mapToResponse(PurchaseOrder purchaseOrder, DateTimeFormatter formatter) {
+        VendorResponse vendor = vendorClient.getVendor(purchaseOrder.getVendorId());
 
         return new PurchaseOrderResponse(
-                po.getPoNumber(),
-                vendor != null ? vendor.getCompanyName() : "Unknown Vendor",// Consider moving this to a constant or DB field
-                po.getStatus().name(),
-                po.getCreatedDate().format(formatter),
-                po.getExpectedDeliveryDate() != null
-                        ? po.getExpectedDeliveryDate().format(formatter)
+                purchaseOrder.getPoNumber(),
+                vendor != null ? vendor.getCompanyName() : "Unknown Vendor",
+                purchaseOrder.getStatus().name(),
+                purchaseOrder.getCreatedDate().format(formatter),
+                purchaseOrder.getExpectedDeliveryDate() != null
+                        ? purchaseOrder.getExpectedDeliveryDate().format(formatter)
                         : null,
-                po.getTotalAmount(),
-                po.getCreatedBy(),
-                po.getItems().stream()
+                purchaseOrder.getTotalAmount(),
+                purchaseOrder.getCreatedBy(),
+                purchaseOrder.getItems().stream()
                         .map(PurchaseOrderItem::getSku)
                         .toList()
         );

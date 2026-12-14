@@ -1,8 +1,12 @@
 package com.example.demo.service;
 
+import com.example.demo.config.InventoryClient;
+import com.example.demo.config.VendorClient;
 import com.example.demo.dto.ArrivalShipmentDto;
+import com.example.demo.dto.InventoryItemResponse;
 import com.example.demo.dto.ItemDto;
 import com.example.demo.dto.TimeLineEventsDto;
+import com.example.demo.dto.VendorResponse;
 import com.example.demo.entity.PurchaseOrder;
 import com.example.demo.entity.PurchaseOrderItem;
 import com.example.demo.entity.Shipment;
@@ -10,7 +14,6 @@ import com.example.demo.entity.ShipmentTimeLineEvent;
 import com.example.demo.enums.ShipmentStatus;
 import com.example.demo.repo.ShipmentRepository;
 import com.example.demo.repo.ShipmentTimelineEventRepository;
-import com.example.demo.service.ShipmentService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
@@ -25,7 +28,6 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -37,11 +39,43 @@ class ShipmentServiceTest {
     @Mock
     private ShipmentTimelineEventRepository shipmentTimelineEventRepository;
 
+    @Mock
+    private InventoryClient inventoryClient;
+
+    @Mock
+    private VendorClient vendorClient;
+
     @InjectMocks
     private ShipmentService shipmentService;
 
     @Test
-    void findByShipmentCommingBetween_shouldReturnMappedArrivalShipments() {
+    void activeRowsUseOrderVendorAndKeepSkuFallbackAndItemOrder() {
+        PurchaseOrderItem withSku = new PurchaseOrderItem();
+        withSku.setSku("A");
+        withSku.setQuantity(2);
+        PurchaseOrderItem withoutSku = new PurchaseOrderItem();
+        withoutSku.setInventoryItemId(42L);
+        withoutSku.setQuantity(3);
+        PurchaseOrder order = new PurchaseOrder();
+        order.setVendorId(8L);
+        order.setItems(List.of(withSku, withoutSku));
+        Shipment shipment = Shipment.builder().purchaseOrder(order).status(ShipmentStatus.IN_TRANSIT).build();
+        VendorResponse vendor = new VendorResponse();
+        vendor.setCompanyName("Warehouse supplier");
+        when(shipmentRepository.findByStatusIn(List.of(ShipmentStatus.APPROVED, ShipmentStatus.IN_TRANSIT)))
+                .thenReturn(List.of(shipment));
+        when(vendorClient.getVendor(8L)).thenReturn(vendor);
+
+        var row = shipmentService.getActiveShipmentRows().getFirst();
+
+        assertEquals("Warehouse supplier", row.vendorId());
+        assertEquals("A x2, Item#42 x3", row.items());
+        assertEquals(5, row.qty());
+        verifyNoInteractions(inventoryClient);
+    }
+
+    @Test
+    void getIncomingShipmentsForCurrentWeek_shouldReturnMappedArrivalShipments() {
         // Arrange
         PurchaseOrderItem item1 = new PurchaseOrderItem();
         item1.setInventoryItemId(101L);
@@ -53,22 +87,32 @@ class ShipmentServiceTest {
         item2.setSku("SKU-102");
         item2.setQuantity(3);
 
-        PurchaseOrder po = new PurchaseOrder();
-        po.setPoNumber("PO-1001");
-        po.setItems(List.of(item1, item2));
+        PurchaseOrder purchaseOrder = new PurchaseOrder();
+        purchaseOrder.setPoNumber("PO-1001");
+        purchaseOrder.setVendorId(10L);
+        purchaseOrder.setItems(List.of(item1, item2));
 
         Shipment shipment = new Shipment();
         shipment.setId(1L);
-        shipment.setPurchaseOrder(po);
+        shipment.setPurchaseOrder(purchaseOrder);
         shipment.setTrackingId("TRK-123");
         shipment.setEstimatedArrival(LocalDate.of(2026, 4, 5));
         shipment.setStatus(ShipmentStatus.APPROVED);
 
+        VendorResponse vendor = new VendorResponse();
+        vendor.setCompanyName("Stark Industry");
+        InventoryItemResponse firstProduct = new InventoryItemResponse();
+        firstProduct.setName("101");
+        InventoryItemResponse secondProduct = new InventoryItemResponse();
+        secondProduct.setName("102");
+        when(vendorClient.getVendor(10L)).thenReturn(vendor);
+        when(inventoryClient.getInventoryItemResponse(101L)).thenReturn(firstProduct);
+        when(inventoryClient.getInventoryItemResponse(102L)).thenReturn(secondProduct);
         when(shipmentRepository.findByEstimatedArrivalBetween(any(LocalDate.class), any(LocalDate.class)))
                 .thenReturn(List.of(shipment));
 
         // Act
-        List<ArrivalShipmentDto> result = shipmentService.findByShipmentCommingBetween();
+        List<ArrivalShipmentDto> result = shipmentService.getIncomingShipmentsForCurrentWeek();
 
         // Assert
         assertNotNull(result);
@@ -96,16 +140,20 @@ class ShipmentServiceTest {
         assertEquals("SKU-102", secondItem.sku());
         assertEquals(3, secondItem.ordered());
         assertEquals(50, secondItem.remaining());
+
+        verify(vendorClient).getVendor(10L);
+        verify(inventoryClient).getInventoryItemResponse(101L);
+        verify(inventoryClient).getInventoryItemResponse(102L);
     }
 
     @Test
-    void findByShipmentCommingBetween_shouldReturnEmptyList_whenRepositoryReturnsEmpty() {
+    void getIncomingShipmentsForCurrentWeek_shouldReturnEmptyList_whenRepositoryReturnsEmpty() {
         // Arrange
         when(shipmentRepository.findByEstimatedArrivalBetween(any(LocalDate.class), any(LocalDate.class)))
                 .thenReturn(List.of());
 
         // Act
-        List<ArrivalShipmentDto> result = shipmentService.findByShipmentCommingBetween();
+        List<ArrivalShipmentDto> result = shipmentService.getIncomingShipmentsForCurrentWeek();
 
         // Assert
         assertNotNull(result);
@@ -192,7 +240,7 @@ class ShipmentServiceTest {
     }
 
     @Test
-    void getShipmentTimeLine_shouldReturnMappedTimelineEvents() {
+    void getShipmentTimeline_shouldReturnMappedTimelineEvents() {
         // Arrange
         PurchaseOrderItem item1 = new PurchaseOrderItem();
         item1.setSku("SKU-101");
@@ -200,11 +248,11 @@ class ShipmentServiceTest {
         PurchaseOrderItem item2 = new PurchaseOrderItem();
         item2.setSku("SKU-102");
 
-        PurchaseOrder po = new PurchaseOrder();
-        po.setItems(List.of(item1, item2));
+        PurchaseOrder purchaseOrder = new PurchaseOrder();
+        purchaseOrder.setItems(List.of(item1, item2));
 
         Shipment shipment = new Shipment();
-        shipment.setPurchaseOrder(po);
+        shipment.setPurchaseOrder(purchaseOrder);
         shipment.setTrackingId("TRK-555");
 
         ShipmentTimeLineEvent event = new ShipmentTimeLineEvent();
@@ -218,7 +266,7 @@ class ShipmentServiceTest {
                 .thenReturn(List.of(event));
 
         // Act
-        List<TimeLineEventsDto> result = shipmentService.getShipmentTimeLine("TRK-555");
+        List<TimeLineEventsDto> result = shipmentService.getShipmentTimeline("TRK-555");
 
         // Assert
         assertNotNull(result);
@@ -233,13 +281,13 @@ class ShipmentServiceTest {
     }
 
     @Test
-    void getShipmentTimeLine_shouldReturnEmptyList_whenNoEventsFound() {
+    void getShipmentTimeline_shouldReturnEmptyList_whenNoEventsFound() {
         // Arrange
         when(shipmentTimelineEventRepository.findByShipmentTrackingIdOrderByEventTimeAsc("TRK-EMPTY"))
                 .thenReturn(List.of());
 
         // Act
-        List<TimeLineEventsDto> result = shipmentService.getShipmentTimeLine("TRK-EMPTY");
+        List<TimeLineEventsDto> result = shipmentService.getShipmentTimeline("TRK-EMPTY");
 
         // Assert
         assertNotNull(result);

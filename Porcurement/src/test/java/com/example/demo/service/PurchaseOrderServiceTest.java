@@ -1,11 +1,12 @@
 package com.example.demo.service;
 
-
+import com.example.demo.config.VendorClient;
 import com.example.demo.dto.CreatePurchaseOrderItemRequest;
 import com.example.demo.dto.CreatePurchaseOrderRequest;
 import com.example.demo.dto.PartialItemRequest;
 import com.example.demo.dto.PartialReceiptRequest;
 import com.example.demo.dto.PurchaseOrderResponse;
+import com.example.demo.dto.VendorResponse;
 import com.example.demo.entity.PartialReceipt;
 import com.example.demo.entity.PurchaseOrder;
 import com.example.demo.entity.PurchaseOrderItem;
@@ -25,7 +26,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -44,25 +44,28 @@ import static org.mockito.Mockito.*;
 class PurchaseOrderServiceTest {
 
     @Mock
-    private PurchaseOrderRepository repo;
+    private PurchaseOrderRepository purchaseOrderRepository;
 
     @Mock
-    private PartialReceiptRepository partialRepo;
+    private PartialReceiptRepository partialReceiptRepository;
 
     @Mock
-    private PartialReceiptItemRepository partialItemRepo;
+    private PartialReceiptItemRepository partialReceiptItemRepository;
 
     @Mock
-    private PurchaseOrderItemRepository purchaseOrderItemRepo;
+    private PurchaseOrderItemRepository purchaseOrderItemRepository;
 
     @Mock
-    private ShipmentRepository shipmentRepo;
+    private ShipmentRepository shipmentRepository;
 
     @Mock
     private ShipmentTimelineEventRepository shipmentTimelineEventRepository;
 
+    @Mock
+    private VendorClient vendorClient;
+
     @InjectMocks
-    private PurchaseOrderService service;
+    private PurchaseOrderService purchaseOrderService;
 
     private PurchaseOrder purchaseOrder;
     private PurchaseOrderItem purchaseOrderItem;
@@ -95,6 +98,53 @@ class PurchaseOrderServiceTest {
     }
 
     @Nested
+    class UpdateTests {
+        @Test
+        void matchesInventoryIdBeforeSkuAndPreservesReceivedQuantities() {
+            purchaseOrderItem.setReceivedQty(4);
+            purchaseOrderItem.setDamagedQty(2);
+            PurchaseOrderItem otherItem = new PurchaseOrderItem();
+            otherItem.setInventoryItemId(2000L);
+            otherItem.setSku("OTHER");
+            purchaseOrder.addItem(otherItem);
+            var items = List.of(
+                    new CreatePurchaseOrderItemRequest(2000L, "SKU-001", 3, BigDecimal.TEN),
+                    new CreatePurchaseOrderItemRequest(3000L, "SKU-001", 5, BigDecimal.ONE),
+                    new CreatePurchaseOrderItemRequest(4000L, "NEW", 7, BigDecimal.ONE));
+            var request = new CreatePurchaseOrderRequest(10L, LocalDate.now(), "Air", null,
+                    PurchaseOrderStatus.SENT, BigDecimal.TEN, items);
+            when(purchaseOrderRepository.findByPoNumber(purchaseOrder.getPoNumber())).thenReturn(Optional.of(purchaseOrder));
+            when(purchaseOrderRepository.save(purchaseOrder)).thenReturn(purchaseOrder);
+
+            purchaseOrderService.updatePurchaseOrder(purchaseOrder.getPoNumber(), request);
+
+            assertEquals(3, otherItem.getQuantity());
+            assertEquals(3000L, purchaseOrderItem.getInventoryItemId());
+            assertEquals(4, purchaseOrderItem.getReceivedQty());
+            assertEquals(2, purchaseOrderItem.getDamagedQty());
+            assertEquals(0, purchaseOrderItem.getRemainingQty());
+            assertEquals(3, purchaseOrder.getItems().size());
+            PurchaseOrderItem added = purchaseOrder.getItems().get(2);
+            assertSame(purchaseOrder, added.getPurchaseOrder());
+            assertEquals(7, added.getRemainingQty());
+            assertEquals(0, added.getReceivedQty());
+        }
+
+        @Test
+        void rejectsOmittedExistingItemsBeforeSaving() {
+            var request = new CreatePurchaseOrderRequest(10L, LocalDate.now(), "Air", null,
+                    PurchaseOrderStatus.SENT, BigDecimal.TEN, List.of());
+            when(purchaseOrderRepository.findByPoNumber(purchaseOrder.getPoNumber())).thenReturn(Optional.of(purchaseOrder));
+
+            var error = assertThrows(IllegalStateException.class,
+                    () -> purchaseOrderService.updatePurchaseOrder(purchaseOrder.getPoNumber(), request));
+            assertEquals("Cannot remove existing item with SKU: SKU-001. This item may already be referenced by partial receipts.",
+                    error.getMessage());
+            verify(purchaseOrderRepository, never()).save(any());
+        }
+    }
+
+    @Nested
     @DisplayName("create() tests")
     class CreateTests {
 
@@ -115,12 +165,12 @@ class PurchaseOrderServiceTest {
                             List.of(itemRequest)
                     );
 
-            when(repo.countByCreatedDateBetween(any(LocalDateTime.class), any(LocalDateTime.class)))
+            when(purchaseOrderRepository.countByCreatedDateBetween(any(LocalDateTime.class), any(LocalDateTime.class)))
                     .thenReturn(0L);
 
-            when(repo.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(purchaseOrderRepository.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-            PurchaseOrder result = service.create(request);
+            PurchaseOrder result = purchaseOrderService.create(request);
 
             assertNotNull(result);
             assertEquals(10L, result.getVendorId());
@@ -139,7 +189,7 @@ class PurchaseOrderServiceTest {
             assertEquals(0, savedItem.getDamagedQty());
             assertEquals(10, savedItem.getRemainingQty());
 
-            verify(repo).save(any(PurchaseOrder.class));
+            verify(purchaseOrderRepository).save(any(PurchaseOrder.class));
         }
     }
 
@@ -150,9 +200,12 @@ class PurchaseOrderServiceTest {
         @Test
         @DisplayName("should return mapped purchase order responses")
         void shouldReturnMappedPurchaseOrderResponses() {
-            when(repo.findAllWithItemsOrderByPoNumberDesc()).thenReturn(List.of(purchaseOrder));
+            VendorResponse vendor = new VendorResponse();
+            vendor.setCompanyName("TechSupply Inc.");
+            when(purchaseOrderRepository.findAllWithItemsOrderByPoNumberDesc()).thenReturn(List.of(purchaseOrder));
+            when(vendorClient.getVendor(10L)).thenReturn(vendor);
 
-            List<PurchaseOrderResponse> responses = service.getAllPurchaseOrders();
+            List<PurchaseOrderResponse> responses = purchaseOrderService.getAllPurchaseOrders();
 
             assertNotNull(responses);
             assertEquals(1, responses.size());
@@ -165,7 +218,8 @@ class PurchaseOrderServiceTest {
             assertEquals(purchaseOrder.getCreatedBy(), response.creator());
             assertEquals(List.of("SKU-001"), response.items());
 
-            verify(repo).findAllWithItemsOrderByPoNumberDesc();
+            verify(purchaseOrderRepository).findAllWithItemsOrderByPoNumberDesc();
+            verify(vendorClient).getVendor(10L);
         }
     }
 
@@ -176,11 +230,11 @@ class PurchaseOrderServiceTest {
         @Test
         @DisplayName("should approve purchase order and create shipment when shipment does not exist")
         void shouldApprovePurchaseOrderAndCreateShipment() {
-            when(repo.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
-            when(repo.countByCreatedDateBetween(any(LocalDateTime.class), any(LocalDateTime.class)))
+            when(purchaseOrderRepository.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
+            when(purchaseOrderRepository.countByCreatedDateBetween(any(LocalDateTime.class), any(LocalDateTime.class)))
                     .thenReturn(0L);
 
-            when(shipmentRepo.findByTrackingId(anyString())).thenAnswer(invocation -> {
+            when(shipmentRepository.findByTrackingId(anyString())).thenAnswer(invocation -> {
                 String trackingId = invocation.getArgument(0);
 
                 Shipment shipment = Shipment.builder()
@@ -196,47 +250,47 @@ class PurchaseOrderServiceTest {
                 shipment.setPurchaseOrder(purchaseOrder);
                 return Optional.of(shipment);
             });
-            when(repo.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(shipmentRepo.save(any(Shipment.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(purchaseOrderRepository.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(shipmentRepository.save(any(Shipment.class))).thenAnswer(invocation -> invocation.getArgument(0));
             when(shipmentTimelineEventRepository.save(any(ShipmentTimeLineEvent.class)))
                     .thenAnswer(invocation -> invocation.getArgument(0));
 
-            PurchaseOrder result = service.approveBySupplier("PO-2026-0001", "supplierUser");
+            PurchaseOrder result = purchaseOrderService.approveBySupplier("PO-2026-0001", "supplierUser");
 
             assertNotNull(result);
             assertEquals(PurchaseOrderStatus.APPROVED, result.getStatus());
-            verify(repo).save(any(PurchaseOrder.class));
-            verify(shipmentRepo).save(any(Shipment.class));
+            verify(purchaseOrderRepository).save(any(PurchaseOrder.class));
+            verify(shipmentRepository).save(any(Shipment.class));
             verify(shipmentTimelineEventRepository).save(any(ShipmentTimeLineEvent.class));
         }
 
         @Test
         @DisplayName("should throw exception when purchase order not found")
         void shouldThrowWhenPurchaseOrderNotFound() {
-            when(repo.findByPoNumber("PO-404")).thenReturn(Optional.empty());
+            when(purchaseOrderRepository.findByPoNumber("PO-404")).thenReturn(Optional.empty());
 
             IllegalArgumentException ex = assertThrows(
                     IllegalArgumentException.class,
-                    () -> service.approveBySupplier("PO-404", "supplierUser")
+                    () -> purchaseOrderService.approveBySupplier("PO-404", "supplierUser")
             );
 
             assertEquals("PO not found: PO-404", ex.getMessage());
-            verify(repo, never()).save(any());
+            verify(purchaseOrderRepository, never()).save(any());
         }
 
         @Test
         @DisplayName("should throw exception when purchase order status is not SENT")
         void shouldThrowWhenPurchaseOrderNotSent() {
             purchaseOrder.setStatus(PurchaseOrderStatus.DRAFT);
-            when(repo.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
+            when(purchaseOrderRepository.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
 
             IllegalStateException ex = assertThrows(
                     IllegalStateException.class,
-                    () -> service.approveBySupplier("PO-2026-0001", "supplierUser")
+                    () -> purchaseOrderService.approveBySupplier("PO-2026-0001", "supplierUser")
             );
 
             assertEquals("Only SENT purchase orders can be approved.", ex.getMessage());
-            verify(repo, never()).save(any());
+            verify(purchaseOrderRepository, never()).save(any());
         }
     }
 
@@ -247,9 +301,9 @@ class PurchaseOrderServiceTest {
         @Test
         @DisplayName("should return purchase order by id")
         void shouldReturnPurchaseOrderById() {
-            when(repo.findById(1L)).thenReturn(Optional.of(purchaseOrder));
+            when(purchaseOrderRepository.findById(1L)).thenReturn(Optional.of(purchaseOrder));
 
-            PurchaseOrder result = service.get(1L);
+            PurchaseOrder result = purchaseOrderService.get(1L);
 
             assertNotNull(result);
             assertEquals(1L, result.getId());
@@ -259,11 +313,11 @@ class PurchaseOrderServiceTest {
         @Test
         @DisplayName("should throw exception when purchase order not found by id")
         void shouldThrowWhenPurchaseOrderNotFoundById() {
-            when(repo.findById(99L)).thenReturn(Optional.empty());
+            when(purchaseOrderRepository.findById(99L)).thenReturn(Optional.empty());
 
             IllegalArgumentException ex = assertThrows(
                     IllegalArgumentException.class,
-                    () -> service.get(99L)
+                    () -> purchaseOrderService.get(99L)
             );
 
             assertEquals("PO not found: 99", ex.getMessage());
@@ -310,24 +364,24 @@ class PurchaseOrderServiceTest {
                     List.of(itemRequest)
             );
 
-            when(repo.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
-            when(shipmentRepo.findByTrackingId("TRC-2026-0001")).thenReturn(Optional.of(shipment));
-            when(purchaseOrderItemRepo.findByIdAndPurchaseOrderId(101L, 1L))
+            when(purchaseOrderRepository.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
+            when(shipmentRepository.findByTrackingId("TRC-2026-0001")).thenReturn(Optional.of(shipment));
+            when(purchaseOrderItemRepository.findByIdAndPurchaseOrderId(101L, 1L))
                     .thenReturn(Optional.of(purchaseOrderItem));
-            when(repo.countByCreatedDateBetween(any(LocalDateTime.class), any(LocalDateTime.class)))
+            when(purchaseOrderRepository.countByCreatedDateBetween(any(LocalDateTime.class), any(LocalDateTime.class)))
                     .thenReturn(1L);
 
-            when(repo.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(shipmentRepo.save(any(Shipment.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(partialRepo.save(any(PartialReceipt.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(partialItemRepo.saveAll(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
+            when(purchaseOrderRepository.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(shipmentRepository.save(any(Shipment.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(partialReceiptRepository.save(any(PartialReceipt.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(partialReceiptItemRepository.saveAll(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
 
-            assertDoesNotThrow(() -> service.savePartialReceipt(request));
+            assertDoesNotThrow(() -> purchaseOrderService.savePartialReceipt(request));
 
-            verify(repo, atLeast(1)).save(any(PurchaseOrder.class));
-            verify(shipmentRepo).save(shipment);
-            verify(partialRepo).save(any(PartialReceipt.class));
-            verify(partialItemRepo).saveAll(anyList());
+            verify(purchaseOrderRepository, atLeast(1)).save(any(PurchaseOrder.class));
+            verify(shipmentRepository).save(shipment);
+            verify(partialReceiptRepository).save(any(PartialReceipt.class));
+            verify(partialReceiptItemRepository).saveAll(anyList());
         }
 
         @Test
@@ -366,19 +420,21 @@ class PurchaseOrderServiceTest {
                     List.of(itemRequest)
             );
 
-            when(repo.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
-            when(shipmentRepo.findByTrackingId("TRC-2026-0001")).thenReturn(Optional.of(shipment));
-            when(purchaseOrderItemRepo.findByIdAndPurchaseOrderId(101L, 1L))
+            when(purchaseOrderRepository.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
+            when(shipmentRepository.findByTrackingId("TRC-2026-0001")).thenReturn(Optional.of(shipment));
+            when(purchaseOrderItemRepository.findByIdAndPurchaseOrderId(101L, 1L))
                     .thenReturn(Optional.of(purchaseOrderItem));
-            when(repo.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(shipmentRepo.save(any(Shipment.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(partialRepo.save(any(PartialReceipt.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(partialItemRepo.saveAll(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
+            when(purchaseOrderRepository.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(shipmentRepository.save(any(Shipment.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(partialReceiptRepository.save(any(PartialReceipt.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(partialReceiptItemRepository.saveAll(anyList())).thenAnswer(invocation -> invocation.getArgument(0));
 
-            assertDoesNotThrow(() -> service.savePartialReceipt(request));
+            assertDoesNotThrow(() -> purchaseOrderService.savePartialReceipt(request));
 
-            verify(partialRepo).save(any(PartialReceipt.class));
-            verify(partialItemRepo).saveAll(anyList());
+            verify(purchaseOrderRepository).countByCreatedDateBetween(any(), any());
+            verify(purchaseOrderRepository, times(1)).save(any());
+            verify(partialReceiptRepository).save(any(PartialReceipt.class));
+            verify(partialReceiptItemRepository).saveAll(anyList());
         }
 
         @Test
@@ -395,11 +451,11 @@ class PurchaseOrderServiceTest {
                     List.of(new PartialItemRequest(101L, "Item 1", 10, 5, 0, 5, 0))
             );
 
-            when(repo.findByPoNumber("PO-404")).thenReturn(Optional.empty());
+            when(purchaseOrderRepository.findByPoNumber("PO-404")).thenReturn(Optional.empty());
 
             EntityNotFoundException ex = assertThrows(
                     EntityNotFoundException.class,
-                    () -> service.savePartialReceipt(request)
+                    () -> purchaseOrderService.savePartialReceipt(request)
             );
 
             assertEquals("PO not found: PO-404", ex.getMessage());
@@ -419,12 +475,12 @@ class PurchaseOrderServiceTest {
                     List.of(new PartialItemRequest(101L, "Item 1", 10, 5, 0, 5, 0))
             );
 
-            when(repo.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
-            when(shipmentRepo.findByTrackingId("TRC-404")).thenReturn(Optional.empty());
+            when(purchaseOrderRepository.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
+            when(shipmentRepository.findByTrackingId("TRC-404")).thenReturn(Optional.empty());
 
             EntityNotFoundException ex = assertThrows(
                     EntityNotFoundException.class,
-                    () -> service.savePartialReceipt(request)
+                    () -> purchaseOrderService.savePartialReceipt(request)
             );
 
             assertEquals("Shipment not found: TRC-404", ex.getMessage());
@@ -452,12 +508,12 @@ class PurchaseOrderServiceTest {
                     List.of(new PartialItemRequest(101L, "Item 1", 10, 5, 0, 5, 0))
             );
 
-            when(repo.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
-            when(shipmentRepo.findByTrackingId("TRC-2026-0001")).thenReturn(Optional.of(shipment));
+            when(purchaseOrderRepository.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
+            when(shipmentRepository.findByTrackingId("TRC-2026-0001")).thenReturn(Optional.of(shipment));
 
             IllegalArgumentException ex = assertThrows(
                     IllegalArgumentException.class,
-                    () -> service.savePartialReceipt(request)
+                    () -> purchaseOrderService.savePartialReceipt(request)
             );
 
             assertEquals("Shipment does not belong to the provided purchase order", ex.getMessage());
@@ -492,14 +548,14 @@ class PurchaseOrderServiceTest {
                     List.of(invalidItem)
             );
 
-            when(repo.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
-            when(shipmentRepo.findByTrackingId("TRC-2026-0001")).thenReturn(Optional.of(shipment));
-            when(purchaseOrderItemRepo.findByIdAndPurchaseOrderId(101L, 1L))
+            when(purchaseOrderRepository.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
+            when(shipmentRepository.findByTrackingId("TRC-2026-0001")).thenReturn(Optional.of(shipment));
+            when(purchaseOrderItemRepository.findByIdAndPurchaseOrderId(101L, 1L))
                     .thenReturn(Optional.of(purchaseOrderItem));
 
             IllegalArgumentException ex = assertThrows(
                     IllegalArgumentException.class,
-                    () -> service.savePartialReceipt(request)
+                    () -> purchaseOrderService.savePartialReceipt(request)
             );
 
             assertTrue(ex.getMessage().contains("negative"));
@@ -513,16 +569,16 @@ class PurchaseOrderServiceTest {
         @Test
         @DisplayName("should void purchase order successfully")
         void shouldVoidPurchaseOrderSuccessfully() {
-            when(repo.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
-            when(repo.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(purchaseOrderRepository.findByPoNumber("PO-2026-0001")).thenReturn(Optional.of(purchaseOrder));
+            when(purchaseOrderRepository.save(any(PurchaseOrder.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
             assertDoesNotThrow(() ->
-                    service.voidPurchaseOrder("PO-2026-0001", "Vendor cannot fulfill order", true)
+                    purchaseOrderService.voidPurchaseOrder("PO-2026-0001", "Vendor cannot fulfill order", true)
             );
 
             assertEquals(PurchaseOrderStatus.VOIDED, purchaseOrder.getStatus());
             assertEquals("Vendor cannot fulfill order", purchaseOrder.getInternalNotes());
-            verify(repo).save(purchaseOrder);
+            verify(purchaseOrderRepository).save(purchaseOrder);
         }
 
         @Test
@@ -530,7 +586,7 @@ class PurchaseOrderServiceTest {
         void shouldThrowWhenReasonIsNull() {
             IllegalArgumentException ex = assertThrows(
                     IllegalArgumentException.class,
-                    () -> service.voidPurchaseOrder("PO-2026-0001", null, true)
+                    () -> purchaseOrderService.voidPurchaseOrder("PO-2026-0001", null, true)
             );
 
             assertEquals("Reason is required", ex.getMessage());
@@ -541,7 +597,7 @@ class PurchaseOrderServiceTest {
         void shouldThrowWhenReasonIsBlank() {
             IllegalArgumentException ex = assertThrows(
                     IllegalArgumentException.class,
-                    () -> service.voidPurchaseOrder("PO-2026-0001", "   ", true)
+                    () -> purchaseOrderService.voidPurchaseOrder("PO-2026-0001", "   ", true)
             );
 
             assertEquals("Reason is required", ex.getMessage());
